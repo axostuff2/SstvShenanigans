@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -192,11 +193,11 @@
 
       <!-- Fine Slant / Phase Calibration -->
       <div class="w-full mt-3 pt-3 border-t-2 border-[#334155] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[8px] text-[#94a3b8]">
-        <span>SLANT DRIFT TRIM (CLOCK OFFSET):</span>
+        <span>SLANT DRIFT TRIM (SAMPLES/LINE):</span>
         <div class="flex items-center gap-2">
-          <button onclick="adjustSlant(-0.5)" class="retro-btn bg-[#111317] text-[#e2e8f0] px-2 py-1">-</button>
-          <span id="slant-val" class="text-[#facc15] min-w-[60px] text-center">0.0 MS</span>
-          <button onclick="adjustSlant(0.5)" class="retro-btn bg-[#111317] text-[#e2e8f0] px-2 py-1">+</button>
+          <button onclick="adjustSlant(-2)" class="retro-btn bg-[#111317] text-[#e2e8f0] px-2 py-1">-</button>
+          <span id="slant-val" class="text-[#facc15] min-w-[65px] text-center">0 SMP</span>
+          <button onclick="adjustSlant(2)" class="retro-btn bg-[#111317] text-[#e2e8f0] px-2 py-1">+</button>
           <button onclick="clearRxCanvas()" class="retro-btn bg-[#334155] text-[#e2e8f0] px-2 py-1 ml-2">CLR</button>
         </div>
       </div>
@@ -323,19 +324,31 @@
     let txAnimFrame = null;
     let uploadedImage = null;
 
-    // RX State
+    // RX State (Sample-Accurate DSP Engine)
     let micStream = null;
     let analyser = null;
-    let rxProcessInterval = null;
+    let scriptNode = null;
+    let waterfallAnimFrame = null;
     let isReceiving = false;
-    let rxState = 'IDLE'; // 'IDLE', 'LEADER', 'SCANNING'
+    let rxState = 'IDLE'; // 'IDLE', 'LISTENING', 'MODE_DETECT', 'SCANNING'
     let rxCurrentLine = 0;
-    let rxLineStartTime = 0;
-    let rxSyncHoldMs = 0;
-    let rxLeaderHoldMs = 0;
+    let rxSampleInLine = 0;
+    let rxSyncSamples = 0;
+    let rxLeaderSamples = 0;
+    let rxModeSamples = 0;
     let rxActiveSpeed = 'normal';
-    let slantOffsetMs = 0;
-    let waterfallX = 0;
+    let slantOffsetSamples = 0;
+    let latestInstantFreq = 0;
+    let latestRms = 0;
+
+    // Quadrature FM Demodulator Filter State
+    let demodPhase = 0;
+    let prevI = 0;
+    let prevQ = 0;
+    let lpI = 0;
+    let lpQ = 0;
+    let smoothFreq = 1500;
+    let linePixelBuffer = new Uint8ClampedArray(IMG_W * 4);
 
     // Canvas Elements
     const txCanvas = document.getElementById('tx-canvas');
@@ -638,7 +651,7 @@
 
     /**
      * ============================================================================
-     * RECEIVER (RX) LOGIC - REALTIME FFT WATERFALL & SCANLINE PAINTING
+     * RECEIVER (RX) LOGIC - SAMPLE-ACCURATE QUADRATURE FM DEMODULATOR
      * ============================================================================
      */
 
@@ -656,19 +669,20 @@
         rxCtx.beginPath(); rxCtx.moveTo(0, y); rxCtx.lineTo(IMG_W, y); rxCtx.stroke();
       }
       rxCurrentLine = 0;
+      rxSampleInLine = 0;
       document.getElementById('line-counter').textContent = `LN: 000/${IMG_H}`;
     }
 
-    function adjustSlant(delta) {
-      slantOffsetMs = Math.max(-15, Math.min(15, slantOffsetMs + delta));
-      document.getElementById('slant-val').textContent = `${slantOffsetMs.toFixed(1)} MS`;
+    function adjustSlant(deltaSamples) {
+      slantOffsetSamples = Math.max(-200, Math.min(200, slantOffsetSamples + deltaSamples));
+      document.getElementById('slant-val').textContent = `${slantOffsetSamples} SMP`;
     }
 
     async function startReceiver() {
       if (isReceiving) return;
 
       try {
-        // Request raw audio with echoCancellation/noiseSuppression disabled so SSTV tones aren't mangled
+        // Request raw audio with voice processing disabled so SSTV tones stay crisp
         micStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: false,
@@ -685,26 +699,51 @@
         }
 
         const source = audioCtx.createMediaStreamSource(micStream);
+
+        // 1. Visual Waterfall Analyser
         analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 2048; // High frequency resolution (~21.5 Hz per bin at 44.1kHz)
-        analyser.smoothingTimeConstant = 0.15;
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.2;
+
+        // 2. Sample-Accurate PCM DSP Processor (1024 samples per buffer ~23ms)
+        scriptNode = audioCtx.createScriptProcessor(1024, 1, 1);
+        
+        // Reset demodulator state
+        demodPhase = 0;
+        prevI = 0;
+        prevQ = 0;
+        lpI = 0;
+        lpQ = 0;
+        smoothFreq = 1500;
+        rxSyncSamples = 0;
+        rxLeaderSamples = 0;
+        rxModeSamples = 0;
+
+        scriptNode.onaudioprocess = function(audioEvent) {
+          if (!isReceiving) return;
+          const input = audioEvent.inputBuffer.getChannelData(0);
+          processPcmSamples(input, audioCtx.sampleRate);
+        };
+
+        // Silent output gain node so ScriptProcessor stays active in all browsers
+        const silentGain = audioCtx.createGain();
+        silentGain.gain.value = 0;
+
         source.connect(analyser);
+        source.connect(scriptNode);
+        scriptNode.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
 
         isReceiving = true;
         rxState = 'LISTENING';
-        rxSyncHoldMs = 0;
-        rxLeaderHoldMs = 0;
 
         document.getElementById('rx-idle-overlay').classList.add('hidden');
         document.getElementById('btn-rx-start').disabled = true;
         document.getElementById('btn-rx-stop').disabled = false;
         document.getElementById('btn-rx-force').disabled = false;
 
-        setStatus('LISTENING FOR 1900HZ HEADER OR 1200HZ SYNC PULSE...', 'ok');
-
-        // High-speed 5ms DSP polling loop (~200Hz sample rate for scanlines)
-        const tickMs = 5;
-        rxProcessInterval = setInterval(() => processAudioFrame(tickMs), tickMs);
+        setStatus('DSP DEMODULATOR ACTIVE. LISTENING FOR SSTV CARRIER...', 'ok');
+        renderWaterfallLoop();
 
       } catch (err) {
         setStatus('MIC ACCESS DENIED. ALLOW MICROPHONE IN BROWSER.', 'err');
@@ -714,7 +753,11 @@
     function stopReceiver() {
       isReceiving = false;
       rxState = 'IDLE';
-      if (rxProcessInterval) clearInterval(rxProcessInterval);
+      if (waterfallAnimFrame) cancelAnimationFrame(waterfallAnimFrame);
+      if (scriptNode) {
+        try { scriptNode.disconnect(); } catch (e) {}
+        scriptNode = null;
+      }
       if (micStream) {
         micStream.getTracks().forEach(t => t.stop());
         micStream = null;
@@ -732,187 +775,220 @@
 
     function forceSyncTrigger() {
       if (!isReceiving) return;
-      clearRxCanvas();
-      rxState = 'SCANNING';
-      rxCurrentLine = 0;
-      rxLineStartTime = performance.now();
-      setStatus('MANUAL SYNC TRIGGERED! DECODING FRAMES...', 'warn');
+      const speedKey = document.getElementById('tx-speed').value || 'normal';
+      startScanning(speedKey);
+      setStatus(`MANUAL SYNC (${SPEED_PROFILES[speedKey].label})! DECODING...`, 'warn');
     }
 
     /**
-     * Parabolic Interpolation Peak Frequency Detector
-     * Finds the exact dominant frequency between 1000 Hz and 2500 Hz
+     * Sample-by-Sample Quadrature FM Discriminator (Complex Baseband Mix at 1750 Hz)
+     * Converts raw audio samples directly into exact instantaneous frequency (Hz)
      */
-    function detectDominantFrequency(freqData, sampleRate, fftSize) {
-      const binWidth = sampleRate / fftSize;
-      const minBin = Math.floor(1000 / binWidth);
-      const maxBin = Math.ceil(2500 / binWidth);
+    function processPcmSamples(samples, sampleRate) {
+      const centerFreq = 1750.0; // Midpoint of 1200..2300 Hz SSTV band
+      const omega = (2 * Math.PI * centerFreq) / sampleRate;
+      const lpAlpha = 0.18; // Low-pass filter coefficient (~1.3kHz baseband bandwidth)
+      const freqScale = sampleRate / (2 * Math.PI);
 
-      let maxVal = -1;
-      let peakBin = minBin;
-
-      for (let i = minBin; i <= maxBin; i++) {
-        if (freqData[i] > maxVal) {
-          maxVal = freqData[i];
-          peakBin = i;
-        }
+      // Calculate buffer RMS amplitude for squelch
+      let sumSq = 0;
+      for (let i = 0; i < samples.length; i++) {
+        sumSq += samples[i] * samples[i];
       }
+      const rms = Math.sqrt(sumSq / samples.length);
+      latestRms = rms;
+      const hasSignal = rms > 0.008;
 
-      // Parabolic interpolation around peakBin for sub-bin accuracy
-      let delta = 0;
-      if (peakBin > minBin && peakBin < maxBin) {
-        const y0 = freqData[peakBin - 1];
-        const y1 = freqData[peakBin];
-        const y2 = freqData[peakBin + 1];
-        const denom = (y0 - 2 * y1 + y2);
-        if (denom !== 0) {
-          delta = 0.5 * (y0 - y2) / denom;
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[i];
+
+        // Mix incoming signal with 1750 Hz local quadrature oscillator
+        const rawI = s * Math.cos(demodPhase);
+        const rawQ = -s * Math.sin(demodPhase);
+        demodPhase += omega;
+        if (demodPhase > 2 * Math.PI) demodPhase -= 2 * Math.PI;
+
+        // Single-pole IIR low-pass filter to remove 2*f image frequency
+        lpI += lpAlpha * (rawI - lpI);
+        lpQ += lpAlpha * (rawQ - lpQ);
+
+        // Instantaneous phase difference (fm discriminator: I*dQ - Q*dI)
+        const cross = prevI * lpQ - prevQ * lpI;
+        const dot = prevI * lpI + prevQ * lpQ;
+        prevI = lpI;
+        prevQ = lpQ;
+
+        let instFreq = centerFreq;
+        if (dot !== 0 || cross !== 0) {
+          const dPhase = Math.atan2(cross, dot);
+          instFreq = centerFreq + dPhase * freqScale;
         }
-      }
 
-      const exactFreq = (peakBin + delta) * binWidth;
-      return { freq: exactFreq, magnitude: maxVal };
+        // Light smoothing to suppress acoustic room noise spikes
+        smoothFreq += 0.35 * (instFreq - smoothFreq);
+        latestInstantFreq = smoothFreq;
+
+        // Feed exact sample frequency into SSTV State Machine
+        stepSstvStateMachine(smoothFreq, hasSignal, sampleRate);
+      }
     }
 
-    function processAudioFrame(dtMs) {
-      if (!analyser || !isReceiving) return;
-
-      const bufferLength = analyser.frequencyBinCount;
-      const freqData = new Uint8Array(bufferLength);
-      analyser.getByteFrequencyData(freqData);
-
-      const { freq, magnitude } = detectDominantFrequency(freqData, audioCtx.sampleRate, analyser.fftSize);
-      const squelchThreshold = 115; // Minimum dB byte magnitude (0..255)
-      const hasSignal = magnitude > squelchThreshold;
-
-      // Update UI Readouts
-      document.getElementById('freq-readout').textContent = hasSignal ? `${Math.round(freq)} HZ` : '---- HZ';
-      const sigPct = Math.min(100, Math.max(0, ((magnitude - 60) / 195) * 100));
-      document.getElementById('signal-bar').style.width = `${sigPct}%`;
-
-      // Draw Live Waterfall Column
-      drawWaterfallSlice(freqData, audioCtx.sampleRate, analyser.fftSize);
-
-      const badge = document.getElementById('rx-lock-badge');
-
-      // STATE 1: LISTENING FOR HEADER OR SYNC
+    function stepSstvStateMachine(freq, hasSignal, sampleRate) {
+      // 1. IDLE / LISTENING FOR VIS CALIBRATION HEADER OR 1200HZ SYNC
       if (rxState === 'LISTENING') {
-        if (hasSignal && Math.abs(freq - FREQ_LEADER) < 65) {
-          rxLeaderHoldMs += dtMs;
-          badge.textContent = 'LEADER 1900HZ';
-          badge.className = 'bg-[#facc15] text-[#111317] px-2 py-1 font-bold';
-        } else if (rxLeaderHoldMs > 180 && hasSignal && Math.abs(freq - FREQ_SYNC) < 75) {
-          // Detected 1900Hz leader followed by 1200Hz break -> Wait for mode tone
+        if (hasSignal && Math.abs(freq - FREQ_LEADER) < 85) {
+          rxLeaderSamples++;
+        } else if (rxLeaderSamples > sampleRate * 0.16 && hasSignal && Math.abs(freq - FREQ_SYNC) < 90) {
+          // Heard 1900Hz leader followed by 1200Hz break -> enter mode detect
           rxState = 'MODE_DETECT';
-          rxLeaderHoldMs = 0;
-        } else if (hasSignal && Math.abs(freq - FREQ_SYNC) < 65) {
-          // Direct 1200Hz line sync fallback (mid-transmission lock)
-          rxSyncHoldMs += dtMs;
-          if (rxSyncHoldMs >= 10) {
-            rxSyncHoldMs = 0;
+          rxLeaderSamples = 0;
+          rxModeSamples = 0;
+        } else if (hasSignal && Math.abs(freq - FREQ_SYNC) < 75) {
+          // Direct 1200Hz horizontal sync fallback (locks mid-transmission!)
+          rxSyncSamples++;
+          if (rxSyncSamples >= sampleRate * 0.010) {
+            rxSyncSamples = 0;
             startScanning('normal');
           }
         } else {
-          rxLeaderHoldMs = Math.max(0, rxLeaderHoldMs - dtMs);
-          rxSyncHoldMs = 0;
-          badge.textContent = hasSignal ? 'CARRIER DETECT' : 'NO CARRIER';
-          badge.className = hasSignal ? 'bg-[#38bdf8] text-[#111317] px-2 py-1' : 'bg-[#334155] text-[#e2e8f0] px-2 py-1';
+          if (rxLeaderSamples > 0) rxLeaderSamples = Math.max(0, rxLeaderSamples - 2);
+          rxSyncSamples = 0;
         }
         return;
       }
 
-      // STATE 2: DETECTING SPEED MODE TONE AFTER VIS HEADER
+      // 2. DETECTING SPEED MODE TONE AFTER VIS LEADER
       if (rxState === 'MODE_DETECT') {
-        rxLeaderHoldMs += dtMs;
-        if (rxLeaderHoldMs > 310 && rxLeaderHoldMs < 410 && hasSignal) {
-          // Sample mode tone (1500 = fast, 1700 = normal, 2100 = high)
-          if (Math.abs(freq - 1500) < 90) rxActiveSpeed = 'fast';
-          else if (Math.abs(freq - 2100) < 90) rxActiveSpeed = 'high';
+        rxModeSamples++;
+        // Second 300ms leader lasts ~0.31s, followed by 100ms mode tone
+        if (rxModeSamples > sampleRate * 0.32 && rxModeSamples < sampleRate * 0.40 && hasSignal) {
+          if (Math.abs(freq - 1500) < 95) rxActiveSpeed = 'fast';
+          else if (Math.abs(freq - 2100) < 95) rxActiveSpeed = 'high';
           else rxActiveSpeed = 'normal';
         }
-        if (rxLeaderHoldMs >= 410) {
+        if (rxModeSamples >= sampleRate * 0.41) {
           startScanning(rxActiveSpeed);
         }
         return;
       }
 
-      // STATE 3: ACTIVELY DECODING SCANLINES
+      // 3. SAMPLE-ACCURATE SCANLINE DECODING
       if (rxState === 'SCANNING') {
-        badge.textContent = `LOCKED: ${SPEED_PROFILES[rxActiveSpeed].label}`;
-        badge.className = 'bg-[#00ff66] text-[#111317] px-2 py-1 font-bold';
-
         const prof = SPEED_PROFILES[rxActiveSpeed];
-        const totalLineMs = prof.syncMs + prof.porchMs + (prof.channelMs * 3) + slantOffsetMs;
-        const now = performance.now();
-        const elapsedInLine = now - rxLineStartTime;
+        const syncSmp = Math.round((prof.syncMs / 1000) * sampleRate);
+        const porchSmp = Math.round((prof.porchMs / 1000) * sampleRate);
+        const chanSmp = Math.round((prof.channelMs / 1000) * sampleRate);
+        const nominalLineSmp = syncSmp + porchSmp + (chanSmp * 3) + slantOffsetSamples;
 
-        // Check if we reached the end of the current scanline
-        if (elapsedInLine >= totalLineMs) {
-          rxCurrentLine++;
-          rxLineStartTime += totalLineMs;
-          document.getElementById('line-counter').textContent = `LN: ${String(rxCurrentLine).padStart(3, '0')}/${IMG_H}`;
-
-          if (rxCurrentLine >= IMG_H) {
-            rxState = 'LISTENING';
-            rxCurrentLine = 0;
-            setStatus('FRAME COMPLETE! LISTENING FOR NEXT IMAGE...', 'ok');
+        // Phase-Locked Horizontal Sync Re-alignment (prevents diagonal slant!)
+        // If we are near the end of a scanline (>92%) and hear a crisp 1200Hz sync pulse, snap to next line
+        if (rxSampleInLine > nominalLineSmp * 0.92 && hasSignal && Math.abs(freq - FREQ_SYNC) < 70) {
+          rxSyncSamples++;
+          if (rxSyncSamples >= Math.round(sampleRate * 0.005)) {
+            commitScanlineToCanvas();
+            rxCurrentLine++;
+            // Set sample pointer to 5ms into the sync pulse so alignment stays dead-on
+            rxSampleInLine = Math.round(sampleRate * 0.005);
+            rxSyncSamples = 0;
+            if (rxCurrentLine >= IMG_H) finishFrame();
             return;
           }
+        } else {
+          rxSyncSamples = 0;
         }
 
-        // Re-lock horizontal phase if a crisp 1200Hz sync pulse hits near line boundary
-        if (hasSignal && Math.abs(freq - FREQ_SYNC) < 55 && elapsedInLine > totalLineMs * 0.88) {
-          rxCurrentLine++;
-          rxLineStartTime = now;
-          document.getElementById('line-counter').textContent = `LN: ${String(rxCurrentLine).padStart(3, '0')}/${IMG_H}`;
-          if (rxCurrentLine >= IMG_H) {
-            rxState = 'LISTENING';
-            rxCurrentLine = 0;
-            setStatus('FRAME COMPLETE! LISTENING FOR NEXT IMAGE...', 'ok');
-          }
-          return;
-        }
+        // Advance sample counter
+        rxSampleInLine++;
 
-        // Map elapsed time within scanline to R, G, or B channel & X coordinate
-        const dataStartMs = prof.syncMs + prof.porchMs;
-        const dataElapsed = elapsedInLine - dataStartMs;
+        // Map sample position to R, G, or B pixel
+        const dataStartSmp = syncSmp + porchSmp;
+        const dataSmp = rxSampleInLine - dataStartSmp;
 
-        if (dataElapsed >= 0 && dataElapsed < prof.channelMs * 3) {
-          const channelIdx = Math.floor(dataElapsed / prof.channelMs); // 0=R, 1=G, 2=B
-          const chanProgress = (dataElapsed % prof.channelMs) / prof.channelMs;
-          const x = Math.min(IMG_W - 1, Math.floor(chanProgress * IMG_W));
+        if (dataSmp >= 0 && dataSmp < chanSmp * 3) {
+          const channelIdx = Math.floor(dataSmp / chanSmp); // 0=R, 1=G, 2=B
+          const chanPos = (dataSmp % chanSmp) / chanSmp;
+          const x = Math.min(IMG_W - 1, Math.floor(chanPos * IMG_W));
 
-          // Convert frequency (1500..2300 Hz) to pixel brightness (0..255)
-          const clampedFreq = Math.max(FREQ_BLACK, Math.min(FREQ_WHITE, freq));
-          const brightness = hasSignal
-            ? Math.round(((clampedFreq - FREQ_BLACK) / (FREQ_WHITE - FREQ_BLACK)) * 255)
+          const clamped = Math.max(FREQ_BLACK, Math.min(FREQ_WHITE, freq));
+          const val = hasSignal
+            ? Math.round(((clamped - FREQ_BLACK) / (FREQ_WHITE - FREQ_BLACK)) * 255)
             : 0;
 
-          paintDecodedPixel(x, rxCurrentLine, channelIdx, brightness);
+          const pixOffset = x * 4;
+          linePixelBuffer[pixOffset + channelIdx] = val;
+          linePixelBuffer[pixOffset + 3] = 255;
+        }
+
+        // End of scanline reached via sample clock
+        if (rxSampleInLine >= nominalLineSmp) {
+          commitScanlineToCanvas();
+          rxCurrentLine++;
+          rxSampleInLine = 0;
+          if (rxCurrentLine >= IMG_H) {
+            finishFrame();
+          }
         }
       }
+    }
+
+    function commitScanlineToCanvas() {
+      if (rxCurrentLine < 0 || rxCurrentLine >= IMG_H) return;
+      const imgData = rxCtx.createImageData(IMG_W, 1);
+      imgData.data.set(linePixelBuffer);
+      rxCtx.putImageData(imgData, 0, rxCurrentLine);
+      linePixelBuffer.fill(0);
+    }
+
+    function finishFrame() {
+      rxState = 'LISTENING';
+      rxCurrentLine = 0;
+      rxSampleInLine = 0;
+      document.getElementById('line-counter').textContent = `LN: ${IMG_H}/${IMG_H}`;
+      setStatus('FRAME COMPLETE! LISTENING FOR NEXT IMAGE...', 'ok');
     }
 
     function startScanning(speedKey) {
       rxActiveSpeed = speedKey;
       rxState = 'SCANNING';
       rxCurrentLine = 0;
-      rxLineStartTime = performance.now();
+      rxSampleInLine = 0;
+      linePixelBuffer.fill(0);
       clearRxCanvas();
       document.getElementById('rx-mode-label').textContent = SPEED_PROFILES[speedKey].label;
-      setStatus(`SYNC LOCKED! RECEIVING ${SPEED_PROFILES[speedKey].label} IMAGE...`, 'ok');
+      setStatus(`SYNC LOCKED! DECODING ${SPEED_PROFILES[speedKey].label}...`, 'ok');
     }
 
-    function paintDecodedPixel(x, y, channelIdx, value) {
-      // Paint a 2px wide brush to eliminate any sub-sample gaps between 5ms ticks
-      const brushW = 2;
-      const imgData = rxCtx.getImageData(x, y, brushW, 1);
-      for (let i = 0; i < brushW; i++) {
-        const offset = i * 4;
-        imgData.data[offset + channelIdx] = value;
-        imgData.data[offset + 3] = 255; // Full alpha
+    function renderWaterfallLoop() {
+      if (!isReceiving || !analyser) return;
+
+      const bufferLength = analyser.frequencyBinCount;
+      const freqData = new Uint8Array(bufferLength);
+      analyser.getByteFrequencyData(freqData);
+
+      // Update UI Readouts
+      const hasSignal = latestRms > 0.008;
+      document.getElementById('freq-readout').textContent = hasSignal ? `${Math.round(latestInstantFreq)} HZ` : '---- HZ';
+      const sigPct = Math.min(100, Math.max(0, (latestRms / 0.15) * 100));
+      document.getElementById('signal-bar').style.width = `${sigPct}%`;
+
+      if (rxState === 'SCANNING') {
+        document.getElementById('line-counter').textContent = `LN: ${String(rxCurrentLine + 1).padStart(3, '0')}/${IMG_H}`;
       }
-      rxCtx.putImageData(imgData, x, y);
+
+      const badge = document.getElementById('rx-lock-badge');
+      if (rxState === 'SCANNING') {
+        badge.textContent = `LOCKED: ${SPEED_PROFILES[rxActiveSpeed].label}`;
+        badge.className = 'bg-[#00ff66] text-[#111317] px-2 py-1 font-bold';
+      } else if (rxState === 'MODE_DETECT' || rxLeaderSamples > 0) {
+        badge.textContent = 'HEADER SYNC';
+        badge.className = 'bg-[#facc15] text-[#111317] px-2 py-1 font-bold';
+      } else {
+        badge.textContent = hasSignal ? 'CARRIER DETECT' : 'NO CARRIER';
+        badge.className = hasSignal ? 'bg-[#38bdf8] text-[#111317] px-2 py-1' : 'bg-[#334155] text-[#e2e8f0] px-2 py-1';
+      }
+
+      drawWaterfallSlice(freqData, audioCtx.sampleRate, analyser.fftSize);
+      waterfallAnimFrame = requestAnimationFrame(renderWaterfallLoop);
     }
 
     function drawWaterfallSlice(freqData, sampleRate, fftSize) {
