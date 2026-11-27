@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIR-GAP SSTV // ROBOT-96 WEB TRANSCEIVER</title>
+  
+  <!-- Retro Arcade Font: Press Start 2P -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <style>
+    /* Strict Flat / Zero-Radius Retro Aesthetic */
+    * {
+      border-radius: 0px !important;
+      font-family: 'Press Start 2P', monospace;
+      box-sizing: border-box;
+    }
+
+    body {
+      background-color: #111317;
+      color: #e2e8f0;
+      margin: 0;
+      padding: 0;
+      overflow-x: hidden;
+      user-select: none;
+    }
+
+    /* Custom Scrollbar */
+    ::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #1a1d24;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #00ff66;
+    }
+
+    /* Flat Retro Button Press Effect (Zero Shadow, Hard Border Shift) */
+    .retro-btn {
+      border: 3px solid #e2e8f0;
+      transition: transform 0.05s steps(1), background-color 0.05s steps(1), color 0.05s steps(1);
+      cursor: pointer;
+    }
+    .retro-btn:active:not(:disabled) {
+      transform: translate(2px, 2px);
+    }
+    .retro-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    /* Pixelated Canvas Rendering */
+    canvas {
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      display: block;
+    }
+
+    /* CRT Scanline Overlay on Viewports */
+    .scanlines {
+      background: linear-gradient(
+        rgba(18, 16, 16, 0) 50%, 
+        rgba(0, 0, 0, 0.35) 50%
+      );
+      background-size: 100% 4px;
+      pointer-events: none;
+    }
+
+    /* Blinking Status LED */
+    @keyframes blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0.15; }
+    }
+    .blink-fast {
+      animation: blink 0.6s infinite;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col justify-between p-2 sm:p-4 max-w-4xl mx-auto">
+
+  <!-- TOP HEADER BAR -->
+  <header class="border-4 border-[#e2e8f0] bg-[#1a1d24] p-3 sm:p-4 mb-4">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div>
+        <div class="flex items-center gap-2 mb-2">
+          <span class="inline-block w-3 h-3 bg-[#00ff66] blink-fast"></span>
+          <h1 class="text-xs sm:text-base text-[#00ff66] tracking-wider">AIR-GAP SSTV</h1>
+        </div>
+        <p class="text-[9px] sm:text-[10px] text-[#94a3b8] leading-relaxed">
+          ACOUSTIC IMAGE MODEM // ROBOT-96 PROTOCOL
+        </p>
+      </div>
+      
+      <!-- MODE TABS -->
+      <div class="grid grid-cols-2 gap-2 w-full sm:w-auto">
+        <button id="tab-rx" onclick="switchMode('rx')" class="retro-btn bg-[#00ff66] text-[#111317] border-[#00ff66] px-3 py-3 text-[10px] sm:text-xs font-bold">
+          [RX] DECODE
+        </button>
+        <button id="tab-tx" onclick="switchMode('tx')" class="retro-btn bg-[#111317] text-[#e2e8f0] border-[#e2e8f0] px-3 py-3 text-[10px] sm:text-xs">
+          [TX] SEND
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- STATUS BANNER (REPLACES ALERT) -->
+  <div id="status-bar" class="border-4 border-[#38bdf8] bg-[#0f172a] text-[#38bdf8] p-3 mb-4 text-[9px] sm:text-[10px] leading-relaxed flex items-center justify-between gap-2">
+    <span id="status-text">SYS READY. SELECT RX TO LISTEN OR TX TO BROADCAST.</span>
+    <span id="freq-readout" class="text-[#facc15] whitespace-nowrap">0000 HZ</span>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- RECEIVER (RX) PANEL - ACTS LIKE ROBOT36 / ROBOT96 DECODER -->
+  <!-- ========================================================= -->
+  <main id="panel-rx" class="flex-1 flex flex-col gap-4">
+    
+    <!-- LIVE FREQUENCY WATERFALL & TUNING BAR -->
+    <section class="border-4 border-[#e2e8f0] bg-[#1a1d24] p-3">
+      <div class="flex justify-between items-center mb-2 text-[9px] text-[#94a3b8]">
+        <span>SPECTRUM WATERFALL (1000-2500 HZ)</span>
+        <span id="rx-lock-badge" class="bg-[#334155] text-[#e2e8f0] px-2 py-1">NO CARRIER</span>
+      </div>
+      
+      <!-- Waterfall Canvas -->
+      <div class="relative border-2 border-[#475569] bg-[#090a0d] w-full h-24 sm:h-28 overflow-hidden">
+        <canvas id="waterfall-canvas" class="w-full h-full"></canvas>
+        <!-- Frequency Guide Markers -->
+        <div class="absolute top-0 bottom-0 left-[13.3%] border-l border-dashed border-[#ef4444] pointer-events-none">
+          <span class="bg-[#ef4444] text-[#111317] text-[7px] px-1">SYNC 1200</span>
+        </div>
+        <div class="absolute top-0 bottom-0 left-[33.3%] border-l border-dashed border-[#38bdf8] pointer-events-none">
+          <span class="bg-[#38bdf8] text-[#111317] text-[7px] px-1">BLK 1500</span>
+        </div>
+        <div class="absolute top-0 bottom-0 left-[86.6%] border-l border-dashed border-[#00ff66] pointer-events-none">
+          <span class="bg-[#00ff66] text-[#111317] text-[7px] px-1">WHT 2300</span>
+        </div>
+      </div>
+
+      <!-- Signal Strength Meter -->
+      <div class="mt-3 flex items-center gap-2">
+        <span class="text-[8px] text-[#94a3b8]">SQUELCH:</span>
+        <div class="flex-1 h-4 bg-[#090a0d] border-2 border-[#475569] p-0.5">
+          <div id="signal-bar" class="h-full bg-[#00ff66] w-0 transition-all duration-75"></div>
+        </div>
+        <span id="line-counter" class="text-[8px] text-[#facc15]">LN: 000/120</span>
+      </div>
+    </section>
+
+    <!-- DECODED IMAGE VIEWPORT (ROBOT-96 SCANLINE DISPLAY) -->
+    <section class="border-4 border-[#e2e8f0] bg-[#1a1d24] p-3 flex flex-col items-center">
+      <div class="w-full flex justify-between items-center mb-2 text-[9px] text-[#94a3b8]">
+        <span>DECODED FRAME [160x120 RGB]</span>
+        <span id="rx-mode-label" class="text-[#00ff66]">AUTO-SYNC</span>
+      </div>
+
+      <!-- Canvas Wrapper with 4:3 Aspect Ratio -->
+      <div class="relative w-full max-w-md aspect-[4/3] border-4 border-[#090a0d] bg-[#050608] overflow-hidden">
+        <canvas id="rx-canvas" class="w-full h-full"></canvas>
+        <div class="scanlines absolute inset-0"></div>
+        <!-- Idle Overlay -->
+        <div id="rx-idle-overlay" class="absolute inset-0 flex flex-col items-center justify-center p-4 text-center bg-[#090a0d]/85">
+          <p class="text-[10px] sm:text-xs text-[#00ff66] mb-3 leading-relaxed">PRESS [START RX] TO LISTEN</p>
+          <p class="text-[8px] text-[#94a3b8] leading-loose">
+            POINT MIC AT TRANSMITTING PHONE.<br/>
+            AUTO-TRIGGERS ON 1200HZ SYNC PULSE.
+          </p>
+        </div>
+      </div>
+
+      <!-- RX ACTION BUTTONS -->
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full mt-4">
+        <button id="btn-rx-start" onclick="startReceiver()" class="retro-btn bg-[#00ff66] text-[#111317] border-[#00ff66] py-3 px-2 text-[9px] sm:text-[10px] font-bold">
+          START RX
+        </button>
+        <button id="btn-rx-stop" onclick="stopReceiver()" disabled class="retro-btn bg-[#ef4444] text-[#111317] border-[#ef4444] py-3 px-2 text-[9px] sm:text-[10px] font-bold">
+          STOP RX
+        </button>
+        <button id="btn-rx-force" onclick="forceSyncTrigger()" disabled class="retro-btn bg-[#facc15] text-[#111317] border-[#facc15] py-3 px-2 text-[9px] sm:text-[10px] font-bold">
+          FORCE SYNC
+        </button>
+        <button id="btn-rx-save" onclick="saveDecodedImage()" class="retro-btn bg-[#38bdf8] text-[#111317] border-[#38bdf8] py-3 px-2 text-[9px] sm:text-[10px] font-bold">
+          SAVE PNG
+        </button>
+      </div>
+
+      <!-- Fine Slant / Phase Calibration -->
+      <div class="w-full mt-3 pt-3 border-t-2 border-[#334155] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[8px] text-[#94a3b8]">
+        <span>SLANT DRIFT TRIM (CLOCK OFFSET):</span>
+        <div class="flex items-center gap-2">
+          <button onclick="adjustSlant(-0.5)" class="retro-btn bg-[#111317] text-[#e2e8f0] px-2 py-1">-</button>
+          <span id="slant-val" class="text-[#facc15] min-w-[60px] text-center">0.0 MS</span>
+          <button onclick="adjustSlant(0.5)" class="retro-btn bg-[#111317] text-[#e2e8f0] px-2 py-1">+</button>
+          <button onclick="clearRxCanvas()" class="retro-btn bg-[#334155] text-[#e2e8f0] px-2 py-1 ml-2">CLR</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ========================================================= -->
+  <!-- TRANSMITTER (TX) PANEL - CUSTOM IMAGE TO OVER-THE-AIR SSTV -->
+  <!-- ========================================================= -->
+  <main id="panel-tx" class="hidden flex-1 flex flex-col gap-4">
+    
+    <!-- IMAGE UPLOAD & CALLSIGN OVERLAY -->
+    <section class="border-4 border-[#e2e8f0] bg-[#1a1d24] p-3">
+      <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 mb-3">
+        <span class="text-[9px] sm:text-[10px] text-[#facc15]">1. LOAD CUSTOM IMAGE</span>
+        <label class="retro-btn bg-[#38bdf8] text-[#111317] border-[#38bdf8] px-3 py-2 text-[9px] font-bold inline-block">
+          UPLOAD PHOTO
+          <input type="file" id="tx-file-input" accept="image/*" class="hidden" onchange="handleImageUpload(event)" />
+        </label>
+      </div>
+
+      <!-- Callsign / Overlay Text -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-3">
+        <div class="sm:col-span-2 flex items-center border-2 border-[#475569] bg-[#090a0d] px-2">
+          <span class="text-[8px] text-[#94a3b8] mr-2">TAG:</span>
+          <input type="text" id="tx-callsign" maxlength="16" value="CQ SSTV // 73" oninput="renderTxPreview()"
+            class="w-full bg-transparent text-[#00ff66] text-[10px] py-2 outline-none uppercase" />
+        </div>
+        <select id="tx-speed" onchange="updateDurationEstimate()" class="border-2 border-[#475569] bg-[#090a0d] text-[#facc15] text-[9px] p-2 outline-none">
+          <option value="fast">TURBO (24 SEC)</option>
+          <option value="normal" selected>ROBOT-96 (48 SEC)</option>
+          <option value="high">DX-SLOW (72 SEC)</option>
+        </select>
+      </div>
+
+      <!-- TX Preview Canvas -->
+      <div class="flex flex-col items-center">
+        <div class="relative w-full max-w-md aspect-[4/3] border-4 border-[#090a0d] bg-[#050608] overflow-hidden">
+          <canvas id="tx-canvas" class="w-full h-full"></canvas>
+          <div class="scanlines absolute inset-0"></div>
+          <!-- Progress Line Indicator -->
+          <div id="tx-scan-bar" class="hidden absolute left-0 right-0 h-1 bg-[#ef4444] shadow-none"></div>
+        </div>
+      </div>
+
+      <!-- TX CONTROLS -->
+      <div class="mt-4">
+        <div class="flex justify-between text-[8px] text-[#94a3b8] mb-1">
+          <span>TRANSMISSION PROGRESS</span>
+          <span id="tx-timer" class="text-[#facc15]">EST: 48.0S</span>
+        </div>
+        <div class="w-full h-4 bg-[#090a0d] border-2 border-[#475569] p-0.5 mb-4">
+          <div id="tx-progress-bar" class="h-full bg-[#ef4444] w-0"></div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <button id="btn-tx-start" onclick="startTransmission()" class="retro-btn bg-[#00ff66] text-[#111317] border-[#00ff66] py-3 px-3 text-[10px] sm:text-xs font-bold">
+            TRANSMIT AUDIO
+          </button>
+          <button id="btn-tx-stop" onclick="stopTransmission()" disabled class="retro-btn bg-[#ef4444] text-[#111317] border-[#ef4444] py-3 px-3 text-[10px] sm:text-xs font-bold">
+            ABORT TX
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- OPERATING TIPS -->
+    <section class="border-4 border-[#334155] bg-[#1a1d24] p-3 text-[8px] text-[#94a3b8] leading-loose">
+      <p class="text-[#e2e8f0] mb-1">FIELD OPERATING MANUAL:</p>
+      <p>1. SET TRANSMITTING PHONE SPEAKER VOLUME TO ~75%.</p>
+      <p>2. PLACE RECEIVER DEVICE MIC 15CM - 100CM AWAY.</p>
+      <p>3. MATCH SPEED MODE (TURBO / ROBOT-96 / DX-SLOW) ON BOTH DEVICES.</p>
+    </section>
+  </main>
+
+  <!-- FOOTER -->
+  <footer class="mt-4 border-t-2 border-[#334155] pt-3 flex flex-col sm:flex-row justify-between items-center gap-2 text-[8px] text-[#64748b]">
+    <span>100% CLIENT-SIDE WEB AUDIO SSTV MODEM</span>
+    <span>GITHUB PAGES READY // ZERO SERVER</span>
+  </footer>
+
+  <script>
+    /**
+     * ============================================================================
+     * AIR-GAP SSTV ENGINE (ROBOT-96 STYLE RGB LINE-SEQUENTIAL PROTOCOL)
+     * ============================================================================
+     * Protocol Specs:
+     * - Resolution: 160 x 120 pixels (4:3 aspect ratio, crisp retro SSTV aesthetic)
+     * - VIS Calibration Header:
+     *     1900 Hz Leader (300ms) -> 1200 Hz Break (10ms) -> 1900 Hz Leader (300ms)
+     *     -> Mode Tone (1500Hz=Turbo, 1700Hz=Robot96, 1900Hz=DX) (100ms)
+     * - Per Scanline (120 lines total):
+     *     1. Horizontal Sync Pulse: 1200 Hz (12ms)
+     *     2. Porch: 1500 Hz (3ms)
+     *     3. Red Channel Sweep: 1500 Hz (0) to 2300 Hz (255)
+     *     4. Green Channel Sweep: 1500 Hz (0) to 2300 Hz (255)
+     *     5. Blue Channel Sweep: 1500 Hz (0) to 2300 Hz (255)
+     */
+
+    const IMG_W = 160;
+    const IMG_H = 120;
+
+    // Frequency Constants (Hz)
+    const FREQ_SYNC = 1200;
+    const FREQ_BLACK = 1500;
+    const FREQ_WHITE = 2300;
+    const FREQ_LEADER = 1900;
+
+    // Speed Profiles (milliseconds per color channel)
+    const SPEED_PROFILES = {
+      fast:   { channelMs: 60,  syncMs: 12, porchMs: 3, modeFreq: 1500, label: 'TURBO-24' },
+      normal: { channelMs: 125, syncMs: 12, porchMs: 3, modeFreq: 1700, label: 'ROBOT-96' },
+      high:   { channelMs: 190, syncMs: 15, porchMs: 3, modeFreq: 2100, label: 'DX-SLOW' }
+    };
+
+    // Global State
+    let currentTab = 'rx';
+    let audioCtx = null;
+
+    // TX State
+    let txOscillator = null;
+    let txGain = null;
+    let isTransmitting = false;
+    let txAnimFrame = null;
+    let uploadedImage = null;
+
+    // RX State
+    let micStream = null;
+    let analyser = null;
+    let rxProcessInterval = null;
+    let isReceiving = false;
+    let rxState = 'IDLE'; // 'IDLE', 'LEADER', 'SCANNING'
+    let rxCurrentLine = 0;
+    let rxLineStartTime = 0;
+    let rxSyncHoldMs = 0;
+    let rxLeaderHoldMs = 0;
+    let rxActiveSpeed = 'normal';
+    let slantOffsetMs = 0;
+    let waterfallX = 0;
+
+    // Canvas Elements
+    const txCanvas = document.getElementById('tx-canvas');
+    const txCtx = txCanvas.getContext('2d', { willReadFrequently: true });
+    txCanvas.width = IMG_W;
+    txCanvas.height = IMG_H;
+
+    const rxCanvas = document.getElementById('rx-canvas');
+    const rxCtx = rxCanvas.getContext('2d', { willReadFrequently: true });
+    rxCanvas.width = IMG_W;
+    rxCanvas.height = IMG_H;
+
+    const wfCanvas = document.getElementById('waterfall-canvas');
+    const wfCtx = wfCanvas.getContext('2d');
+
+    // Initialize Default Test Pattern on TX Canvas
+    window.addEventListener('DOMContentLoaded', () => {
+      drawTestCard();
+      clearRxCanvas();
+      resizeWaterfall();
+      window.addEventListener('resize', resizeWaterfall);
+    });
+
+    function resizeWaterfall() {
+      const rect = wfCanvas.parentElement.getBoundingClientRect();
+      wfCanvas.width = Math.max(300, Math.floor(rect.width));
+      wfCanvas.height = Math.max(80, Math.floor(rect.height));
+      wfCtx.fillStyle = '#090a0d';
+      wfCtx.fillRect(0, 0, wfCanvas.width, wfCanvas.height);
+    }
+
+    function setStatus(msg, type = 'info') {
+      const bar = document.getElementById('status-bar');
+      const txt = document.getElementById('status-text');
+      txt.textContent = msg;
+
+      if (type === 'ok') {
+        bar.style.borderColor = '#00ff66';
+        bar.style.color = '#00ff66';
+      } else if (type === 'warn') {
+        bar.style.borderColor = '#facc15';
+        bar.style.color = '#facc15';
+      } else if (type === 'err') {
+        bar.style.borderColor = '#ef4444';
+        bar.style.color = '#ef4444';
+      } else {
+        bar.style.borderColor = '#38bdf8';
+        bar.style.color = '#38bdf8';
+      }
+    }
+
+    function switchMode(mode) {
+      if (isTransmitting) stopTransmission();
+      currentTab = mode;
+
+      const tabRx = document.getElementById('tab-rx');
+      const tabTx = document.getElementById('tab-tx');
+      const panelRx = document.getElementById('panel-rx');
+      const panelTx = document.getElementById('panel-tx');
+
+      if (mode === 'rx') {
+        panelRx.classList.remove('hidden');
+        panelTx.classList.add('hidden');
+        tabRx.className = 'retro-btn bg-[#00ff66] text-[#111317] border-[#00ff66] px-3 py-3 text-[10px] sm:text-xs font-bold';
+        tabTx.className = 'retro-btn bg-[#111317] text-[#e2e8f0] border-[#e2e8f0] px-3 py-3 text-[10px] sm:text-xs';
+        resizeWaterfall();
+        setStatus('RX MODE ACTIVE. READY TO DECODE INCOMING SSTV AUDIO.');
+      } else {
+        if (isReceiving) stopReceiver();
+        panelTx.classList.remove('hidden');
+        panelRx.classList.add('hidden');
+        tabTx.className = 'retro-btn bg-[#00ff66] text-[#111317] border-[#00ff66] px-3 py-3 text-[10px] sm:text-xs font-bold';
+        tabRx.className = 'retro-btn bg-[#111317] text-[#e2e8f0] border-[#e2e8f0] px-3 py-3 text-[10px] sm:text-xs';
+        renderTxPreview();
+        setStatus('TX MODE ACTIVE. UPLOAD AN IMAGE OR USE TEST CARD.');
+      }
+    }
+
+    /**
+     * ============================================================================
+     * TRANSMITTER (TX) LOGIC
+     * ============================================================================
+     */
+
+    function drawTestCard() {
+      // Classic SMPTE / Retro Satellite Test Card
+      const colors = ['#ffffff', '#facc15', '#38bdf8', '#00ff66', '#e879f9', '#ef4444', '#3b82f6'];
+      const barW = IMG_W / colors.length;
+      colors.forEach((col, i) => {
+        txCtx.fillStyle = col;
+        txCtx.fillRect(i * barW, 0, Math.ceil(barW), IMG_H * 0.72);
+      });
+
+      // Grayscale ramp at bottom
+      for (let x = 0; x < IMG_W; x++) {
+        const g = Math.floor((x / IMG_W) * 255);
+        txCtx.fillStyle = `rgb(${g},${g},${g})`;
+        txCtx.fillRect(x, IMG_H * 0.72, 1, IMG_H * 0.28);
+      }
+
+      // Center Box
+      txCtx.fillStyle = '#111317';
+      txCtx.fillRect(20, 32, IMG_W - 40, 36);
+      txCtx.strokeStyle = '#00ff66';
+      txCtx.lineWidth = 2;
+      txCtx.strokeRect(20, 32, IMG_W - 40, 36);
+
+      drawCallsignBanner();
+    }
+
+    function drawCallsignBanner() {
+      const tag = (document.getElementById('tx-callsign').value || 'AIR-GAP SSTV').toUpperCase();
+      txCtx.fillStyle = 'rgba(17, 19, 23, 0.85)';
+      txCtx.fillRect(0, 0, IMG_W, 14);
+      txCtx.fillStyle = '#00ff66';
+      txCtx.font = '8px monospace';
+      txCtx.textBaseline = 'middle';
+      txCtx.fillText(tag, 4, 7);
+    }
+
+    function handleImageUpload(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = function(event) {
+        const img = new Image();
+        img.onload = function() {
+          uploadedImage = img;
+          renderTxPreview();
+          setStatus(`LOADED: ${file.name.toUpperCase()} (${img.width}X${img.height})`, 'ok');
+        };
+        img.src = event.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function renderTxPreview() {
+      if (!uploadedImage) {
+        drawTestCard();
+        return;
+      }
+
+      // Cover-fit image into 160x120
+      const scale = Math.max(IMG_W / uploadedImage.width, IMG_H / uploadedImage.height);
+      const w = uploadedImage.width * scale;
+      const h = uploadedImage.height * scale;
+      const x = (IMG_W - w) / 2;
+      const y = (IMG_H - h) / 2;
+
+      txCtx.fillStyle = '#000000';
+      txCtx.fillRect(0, 0, IMG_W, IMG_H);
+      txCtx.drawImage(uploadedImage, x, y, w, h);
+      drawCallsignBanner();
+    }
+
+    function updateDurationEstimate() {
+      const speedKey = document.getElementById('tx-speed').value;
+      const prof = SPEED_PROFILES[speedKey];
+      const lineSec = (prof.syncMs + prof.porchMs + prof.channelMs * 3) / 1000;
+      const totalSec = (0.71 + lineSec * IMG_H).toFixed(1);
+      document.getElementById('tx-timer').textContent = `EST: ${totalSec}S`;
+    }
+
+    async function startTransmission() {
+      if (isTransmitting) return;
+      renderTxPreview();
+
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+
+      const speedKey = document.getElementById('tx-speed').value;
+      const prof = SPEED_PROFILES[speedKey];
+      const imgData = txCtx.getImageData(0, 0, IMG_W, IMG_H).data;
+
+      isTransmitting = true;
+      document.getElementById('btn-tx-start').disabled = true;
+      document.getElementById('btn-tx-stop').disabled = false;
+      document.getElementById('tx-scan-bar').classList.remove('hidden');
+
+      setStatus(`BROADCASTING ${prof.label} OVER SPEAKER...`, 'warn');
+
+      // Setup Web Audio Oscillator
+      txOscillator = audioCtx.createOscillator();
+      txGain = audioCtx.createGain();
+      txOscillator.type = 'sine';
+      txGain.gain.setValueAtTime(0.85, audioCtx.currentTime);
+
+      txOscillator.connect(txGain);
+      txGain.connect(audioCtx.destination);
+
+      const now = audioCtx.currentTime + 0.05;
+      let t = now;
+
+      // 1. Calibration Header (Triggers Auto-Start on Receiver)
+      txOscillator.frequency.setValueAtTime(FREQ_LEADER, t);
+      t += 0.30; // 300ms 1900Hz
+      txOscillator.frequency.setValueAtTime(FREQ_SYNC, t);
+      t += 0.01; // 10ms 1200Hz break
+      txOscillator.frequency.setValueAtTime(FREQ_LEADER, t);
+      t += 0.30; // 300ms 1900Hz
+      txOscillator.frequency.setValueAtTime(prof.modeFreq, t);
+      t += 0.10; // 100ms mode ID tone
+
+      const headerEndTime = t;
+      const syncDur = prof.syncMs / 1000;
+      const porchDur = prof.porchMs / 1000;
+      const chanDur = prof.channelMs / 1000;
+      const pixelDur = chanDur / IMG_W;
+
+      // 2. Schedule 120 Scanlines (Sync + Porch + R + G + B)
+      for (let y = 0; y < IMG_H; y++) {
+        // Sync pulse (1200 Hz)
+        txOscillator.frequency.setValueAtTime(FREQ_SYNC, t);
+        t += syncDur;
+
+        // Porch (1500 Hz)
+        txOscillator.frequency.setValueAtTime(FREQ_BLACK, t);
+        t += porchDur;
+
+        // Encode Red, Green, Blue sweeps sequentially
+        for (let c = 0; c < 3; c++) {
+          for (let x = 0; x < IMG_W; x++) {
+            const idx = (y * IMG_W + x) * 4 + c;
+            const val = imgData[idx]; // 0..255
+            const freq = FREQ_BLACK + (val / 255) * (FREQ_WHITE - FREQ_BLACK);
+            txOscillator.frequency.setValueAtTime(freq, t);
+            t += pixelDur;
+          }
+        }
+      }
+
+      const totalEndTime = t;
+      txOscillator.start(now);
+      txOscillator.stop(totalEndTime);
+
+      // Visual Progress Loop
+      const scanBar = document.getElementById('tx-scan-bar');
+      const progBar = document.getElementById('tx-progress-bar');
+      const timerTxt = document.getElementById('tx-timer');
+      const freqTxt = document.getElementById('freq-readout');
+
+      function updateTxUI() {
+        if (!isTransmitting) return;
+        const cur = audioCtx.currentTime;
+
+        if (cur >= totalEndTime) {
+          stopTransmission(true);
+          return;
+        }
+
+        const totalDur = totalEndTime - now;
+        const elapsed = Math.max(0, cur - now);
+        const pct = Math.min(100, (elapsed / totalDur) * 100);
+        progBar.style.width = `${pct}%`;
+
+        const rem = Math.max(0, totalEndTime - cur).toFixed(1);
+        timerTxt.textContent = `REM: ${rem}S`;
+
+        if (cur >= headerEndTime) {
+          const lineSpan = (totalEndTime - headerEndTime) / IMG_H;
+          const curLine = Math.min(IMG_H - 1, Math.floor((cur - headerEndTime) / lineSpan));
+          scanBar.style.top = `${(curLine / IMG_H) * 100}%`;
+          freqTxt.textContent = `LN ${curLine + 1}/${IMG_H}`;
+        } else {
+          freqTxt.textContent = `HEADER SYNC`;
+        }
+
+        txAnimFrame = requestAnimationFrame(updateTxUI);
+      }
+
+      txAnimFrame = requestAnimationFrame(updateTxUI);
+    }
+
+    function stopTransmission(completed = false) {
+      isTransmitting = false;
+      if (txAnimFrame) cancelAnimationFrame(txAnimFrame);
+      if (txOscillator) {
+        try { txOscillator.stop(); txOscillator.disconnect(); } catch (e) {}
+        txOscillator = null;
+      }
+
+      document.getElementById('btn-tx-start').disabled = false;
+      document.getElementById('btn-tx-stop').disabled = true;
+      document.getElementById('tx-scan-bar').classList.add('hidden');
+      document.getElementById('tx-progress-bar').style.width = completed ? '100%' : '0%';
+      document.getElementById('freq-readout').textContent = '0000 HZ';
+      updateDurationEstimate();
+
+      if (completed) {
+        setStatus('TRANSMISSION COMPLETE. 73!', 'ok');
+      } else {
+        setStatus('TRANSMISSION ABORTED.', 'warn');
+      }
+    }
+
+    /**
+     * ============================================================================
+     * RECEIVER (RX) LOGIC - REALTIME FFT WATERFALL & SCANLINE PAINTING
+     * ============================================================================
+     */
+
+    function clearRxCanvas() {
+      rxCtx.fillStyle = '#050608';
+      rxCtx.fillRect(0, 0, IMG_W, IMG_H);
+      
+      // Draw subtle grid lines like Robot36 standby screen
+      rxCtx.strokeStyle = '#111827';
+      rxCtx.lineWidth = 1;
+      for (let x = 0; x < IMG_W; x += 20) {
+        rxCtx.beginPath(); rxCtx.moveTo(x, 0); rxCtx.lineTo(x, IMG_H); rxCtx.stroke();
+      }
+      for (let y = 0; y < IMG_H; y += 20) {
+        rxCtx.beginPath(); rxCtx.moveTo(0, y); rxCtx.lineTo(IMG_W, y); rxCtx.stroke();
+      }
+      rxCurrentLine = 0;
+      document.getElementById('line-counter').textContent = `LN: 000/${IMG_H}`;
+    }
+
+    function adjustSlant(delta) {
+      slantOffsetMs = Math.max(-15, Math.min(15, slantOffsetMs + delta));
+      document.getElementById('slant-val').textContent = `${slantOffsetMs.toFixed(1)} MS`;
+    }
+
+    async function startReceiver() {
+      if (isReceiving) return;
+
+      try {
+        // Request raw audio with echoCancellation/noiseSuppression disabled so SSTV tones aren't mangled
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+          }
+        });
+
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume();
+        }
+
+        const source = audioCtx.createMediaStreamSource(micStream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048; // High frequency resolution (~21.5 Hz per bin at 44.1kHz)
+        analyser.smoothingTimeConstant = 0.15;
+        source.connect(analyser);
+
+        isReceiving = true;
+        rxState = 'LISTENING';
+        rxSyncHoldMs = 0;
+        rxLeaderHoldMs = 0;
+
+        document.getElementById('rx-idle-overlay').classList.add('hidden');
+        document.getElementById('btn-rx-start').disabled = true;
+        document.getElementById('btn-rx-stop').disabled = false;
+        document.getElementById('btn-rx-force').disabled = false;
+
+        setStatus('LISTENING FOR 1900HZ HEADER OR 1200HZ SYNC PULSE...', 'ok');
+
+        // High-speed 5ms DSP polling loop (~200Hz sample rate for scanlines)
+        const tickMs = 5;
+        rxProcessInterval = setInterval(() => processAudioFrame(tickMs), tickMs);
+
+      } catch (err) {
+        setStatus('MIC ACCESS DENIED. ALLOW MICROPHONE IN BROWSER.', 'err');
+      }
+    }
+
+    function stopReceiver() {
+      isReceiving = false;
+      rxState = 'IDLE';
+      if (rxProcessInterval) clearInterval(rxProcessInterval);
+      if (micStream) {
+        micStream.getTracks().forEach(t => t.stop());
+        micStream = null;
+      }
+
+      document.getElementById('btn-rx-start').disabled = false;
+      document.getElementById('btn-rx-stop').disabled = true;
+      document.getElementById('btn-rx-force').disabled = true;
+      document.getElementById('rx-lock-badge').textContent = 'OFFLINE';
+      document.getElementById('rx-lock-badge').className = 'bg-[#334155] text-[#e2e8f0] px-2 py-1';
+      document.getElementById('signal-bar').style.width = '0%';
+      document.getElementById('freq-readout').textContent = '0000 HZ';
+      setStatus('RECEIVER STOPPED.');
+    }
+
+    function forceSyncTrigger() {
+      if (!isReceiving) return;
+      clearRxCanvas();
+      rxState = 'SCANNING';
+      rxCurrentLine = 0;
+      rxLineStartTime = performance.now();
+      setStatus('MANUAL SYNC TRIGGERED! DECODING FRAMES...', 'warn');
+    }
+
+    /**
+     * Parabolic Interpolation Peak Frequency Detector
+     * Finds the exact dominant frequency between 1000 Hz and 2500 Hz
+     */
+    function detectDominantFrequency(freqData, sampleRate, fftSize) {
+      const binWidth = sampleRate / fftSize;
+      const minBin = Math.floor(1000 / binWidth);
+      const maxBin = Math.ceil(2500 / binWidth);
+
+      let maxVal = -1;
+      let peakBin = minBin;
+
+      for (let i = minBin; i <= maxBin; i++) {
+        if (freqData[i] > maxVal) {
+          maxVal = freqData[i];
+          peakBin = i;
+        }
+      }
+
+      // Parabolic interpolation around peakBin for sub-bin accuracy
+      let delta = 0;
+      if (peakBin > minBin && peakBin < maxBin) {
+        const y0 = freqData[peakBin - 1];
+        const y1 = freqData[peakBin];
+        const y2 = freqData[peakBin + 1];
+        const denom = (y0 - 2 * y1 + y2);
+        if (denom !== 0) {
+          delta = 0.5 * (y0 - y2) / denom;
+        }
+      }
+
+      const exactFreq = (peakBin + delta) * binWidth;
+      return { freq: exactFreq, magnitude: maxVal };
+    }
+
+    function processAudioFrame(dtMs) {
+      if (!analyser || !isReceiving) return;
+
+      const bufferLength = analyser.frequencyBinCount;
+      const freqData = new Uint8Array(bufferLength);
+      analyser.getByteFrequencyData(freqData);
+
+      const { freq, magnitude } = detectDominantFrequency(freqData, audioCtx.sampleRate, analyser.fftSize);
+      const squelchThreshold = 115; // Minimum dB byte magnitude (0..255)
+      const hasSignal = magnitude > squelchThreshold;
+
+      // Update UI Readouts
+      document.getElementById('freq-readout').textContent = hasSignal ? `${Math.round(freq)} HZ` : '---- HZ';
+      const sigPct = Math.min(100, Math.max(0, ((magnitude - 60) / 195) * 100));
+      document.getElementById('signal-bar').style.width = `${sigPct}%`;
+
+      // Draw Live Waterfall Column
+      drawWaterfallSlice(freqData, audioCtx.sampleRate, analyser.fftSize);
+
+      const badge = document.getElementById('rx-lock-badge');
+
+      // STATE 1: LISTENING FOR HEADER OR SYNC
+      if (rxState === 'LISTENING') {
+        if (hasSignal && Math.abs(freq - FREQ_LEADER) < 65) {
+          rxLeaderHoldMs += dtMs;
+          badge.textContent = 'LEADER 1900HZ';
+          badge.className = 'bg-[#facc15] text-[#111317] px-2 py-1 font-bold';
+        } else if (rxLeaderHoldMs > 180 && hasSignal && Math.abs(freq - FREQ_SYNC) < 75) {
+          // Detected 1900Hz leader followed by 1200Hz break -> Wait for mode tone
+          rxState = 'MODE_DETECT';
+          rxLeaderHoldMs = 0;
+        } else if (hasSignal && Math.abs(freq - FREQ_SYNC) < 65) {
+          // Direct 1200Hz line sync fallback (mid-transmission lock)
+          rxSyncHoldMs += dtMs;
+          if (rxSyncHoldMs >= 10) {
+            rxSyncHoldMs = 0;
+            startScanning('normal');
+          }
+        } else {
+          rxLeaderHoldMs = Math.max(0, rxLeaderHoldMs - dtMs);
+          rxSyncHoldMs = 0;
+          badge.textContent = hasSignal ? 'CARRIER DETECT' : 'NO CARRIER';
+          badge.className = hasSignal ? 'bg-[#38bdf8] text-[#111317] px-2 py-1' : 'bg-[#334155] text-[#e2e8f0] px-2 py-1';
+        }
+        return;
+      }
+
+      // STATE 2: DETECTING SPEED MODE TONE AFTER VIS HEADER
+      if (rxState === 'MODE_DETECT') {
+        rxLeaderHoldMs += dtMs;
+        if (rxLeaderHoldMs > 310 && rxLeaderHoldMs < 410 && hasSignal) {
+          // Sample mode tone (1500 = fast, 1700 = normal, 2100 = high)
+          if (Math.abs(freq - 1500) < 90) rxActiveSpeed = 'fast';
+          else if (Math.abs(freq - 2100) < 90) rxActiveSpeed = 'high';
+          else rxActiveSpeed = 'normal';
+        }
+        if (rxLeaderHoldMs >= 410) {
+          startScanning(rxActiveSpeed);
+        }
+        return;
+      }
+
+      // STATE 3: ACTIVELY DECODING SCANLINES
+      if (rxState === 'SCANNING') {
+        badge.textContent = `LOCKED: ${SPEED_PROFILES[rxActiveSpeed].label}`;
+        badge.className = 'bg-[#00ff66] text-[#111317] px-2 py-1 font-bold';
+
+        const prof = SPEED_PROFILES[rxActiveSpeed];
+        const totalLineMs = prof.syncMs + prof.porchMs + (prof.channelMs * 3) + slantOffsetMs;
+        const now = performance.now();
+        const elapsedInLine = now - rxLineStartTime;
+
+        // Check if we reached the end of the current scanline
+        if (elapsedInLine >= totalLineMs) {
+          rxCurrentLine++;
+          rxLineStartTime += totalLineMs;
+          document.getElementById('line-counter').textContent = `LN: ${String(rxCurrentLine).padStart(3, '0')}/${IMG_H}`;
+
+          if (rxCurrentLine >= IMG_H) {
+            rxState = 'LISTENING';
+            rxCurrentLine = 0;
+            setStatus('FRAME COMPLETE! LISTENING FOR NEXT IMAGE...', 'ok');
+            return;
+          }
+        }
+
+        // Re-lock horizontal phase if a crisp 1200Hz sync pulse hits near line boundary
+        if (hasSignal && Math.abs(freq - FREQ_SYNC) < 55 && elapsedInLine > totalLineMs * 0.88) {
+          rxCurrentLine++;
+          rxLineStartTime = now;
+          document.getElementById('line-counter').textContent = `LN: ${String(rxCurrentLine).padStart(3, '0')}/${IMG_H}`;
+          if (rxCurrentLine >= IMG_H) {
+            rxState = 'LISTENING';
+            rxCurrentLine = 0;
+            setStatus('FRAME COMPLETE! LISTENING FOR NEXT IMAGE...', 'ok');
+          }
+          return;
+        }
+
+        // Map elapsed time within scanline to R, G, or B channel & X coordinate
+        const dataStartMs = prof.syncMs + prof.porchMs;
+        const dataElapsed = elapsedInLine - dataStartMs;
+
+        if (dataElapsed >= 0 && dataElapsed < prof.channelMs * 3) {
+          const channelIdx = Math.floor(dataElapsed / prof.channelMs); // 0=R, 1=G, 2=B
+          const chanProgress = (dataElapsed % prof.channelMs) / prof.channelMs;
+          const x = Math.min(IMG_W - 1, Math.floor(chanProgress * IMG_W));
+
+          // Convert frequency (1500..2300 Hz) to pixel brightness (0..255)
+          const clampedFreq = Math.max(FREQ_BLACK, Math.min(FREQ_WHITE, freq));
+          const brightness = hasSignal
+            ? Math.round(((clampedFreq - FREQ_BLACK) / (FREQ_WHITE - FREQ_BLACK)) * 255)
+            : 0;
+
+          paintDecodedPixel(x, rxCurrentLine, channelIdx, brightness);
+        }
+      }
+    }
+
+    function startScanning(speedKey) {
+      rxActiveSpeed = speedKey;
+      rxState = 'SCANNING';
+      rxCurrentLine = 0;
+      rxLineStartTime = performance.now();
+      clearRxCanvas();
+      document.getElementById('rx-mode-label').textContent = SPEED_PROFILES[speedKey].label;
+      setStatus(`SYNC LOCKED! RECEIVING ${SPEED_PROFILES[speedKey].label} IMAGE...`, 'ok');
+    }
+
+    function paintDecodedPixel(x, y, channelIdx, value) {
+      // Paint a 2px wide brush to eliminate any sub-sample gaps between 5ms ticks
+      const brushW = 2;
+      const imgData = rxCtx.getImageData(x, y, brushW, 1);
+      for (let i = 0; i < brushW; i++) {
+        const offset = i * 4;
+        imgData.data[offset + channelIdx] = value;
+        imgData.data[offset + 3] = 255; // Full alpha
+      }
+      rxCtx.putImageData(imgData, x, y);
+    }
+
+    function drawWaterfallSlice(freqData, sampleRate, fftSize) {
+      const w = wfCanvas.width;
+      const h = wfCanvas.height;
+
+      // Scroll waterfall down by 1 pixel
+      const existing = wfCtx.getImageData(0, 0, w, h - 1);
+      wfCtx.putImageData(existing, 0, 1);
+
+      // Draw top row mapping 1000 Hz -> 2500 Hz across canvas width
+      const binWidth = sampleRate / fftSize;
+      for (let px = 0; px < w; px++) {
+        const hz = 1000 + (px / w) * 1500;
+        const bin = Math.floor(hz / binWidth);
+        const val = freqData[bin] || 0;
+
+        // Retro Phosphor Color Palette
+        if (val < 80) {
+          wfCtx.fillStyle = '#090a0d';
+        } else if (val < 140) {
+          wfCtx.fillStyle = '#0f3822';
+        } else if (val < 200) {
+          wfCtx.fillStyle = '#00ff66';
+        } else {
+          wfCtx.fillStyle = '#facc15';
+        }
+        wfCtx.fillRect(px, 0, 1, 1);
+      }
+    }
+
+    function saveDecodedImage() {
+      const link = document.createElement('a');
+      link.download = `SSTV_ROBOT96_${Date.now()}.png`;
+      link.href = rxCanvas.toDataURL('image/png');
+      link.click();
+      setStatus('DECODED IMAGE SAVED TO DEVICE.', 'ok');
+    }
+  </script>
+</body>
+</html>
